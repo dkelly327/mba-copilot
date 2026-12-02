@@ -7,6 +7,7 @@ import {
   FolderUp,
   Menu,
   MessageSquarePlus,
+  RefreshCw,
   Send,
   Settings,
   Sparkles,
@@ -142,6 +143,10 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // Starter questions written from the student's own documents (empty: use the built-in ones)
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsRound, setSuggestionsRound] = useState(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -249,15 +254,19 @@ export default function Home() {
     }
   }, [error]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || isLoading) return;
+    sendMessage(input);
+  };
+
+  const sendMessage = async (text: string) => {
+    if (!text.trim() || isLoading) return;
     // undefined searches every document, [] none, and null means the document list
     // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
     const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
     if (scope === null) return;
 
-    const userMessage = input.trim();
+    const userMessage = text.trim();
     setInput('');
     setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
     setIsLoading(true);
@@ -668,6 +677,46 @@ export default function Home() {
 
   const searchScope = scopeLabel(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
 
+  // Which documents the starter questions come from, as a stable string so ticking the
+  // same set again doesn't refetch: null while the list loads, 'all', or a JSON id list.
+  const suggestScopeKey = useMemo(() => {
+    const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
+    if (scope === null) return null;
+    return scope === undefined ? 'all' : JSON.stringify(scope);
+  }, [selectedDocIds, documents, documentsLoaded]);
+  const chatIsEmpty = messages.length === 0;
+
+  // Ask the backend for questions drawn from the selected documents whenever the empty
+  // chat screen shows: on load, after a new chat, when the ticks change (after a short
+  // pause, so clicking through ticks sends one request), or when the student asks for more.
+  useEffect(() => {
+    if (suggestScopeKey === null || !chatIsEmpty || documents.length === 0) return;
+    const documentIds = suggestScopeKey === 'all' ? undefined : JSON.parse(suggestScopeKey);
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setSuggestionsLoading(true);
+      try {
+        const res = await fetch('/api/backend/suggest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ document_ids: documentIds, chat_model: settings.chat_model }),
+        });
+        const data: { questions?: string[] } = res.ok ? await res.json() : {};
+        if (!cancelled) setSuggestions(data.questions ?? []);
+      } catch {
+        if (!cancelled) setSuggestions([]);
+      } finally {
+        if (!cancelled) setSuggestionsLoading(false);
+      }
+    }, 500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [suggestScopeKey, chatIsEmpty, documents.length, settings.chat_model, suggestionsRound]);
+
+  const starterQuestions = suggestions.length > 0 ? suggestions : suggestedQuestions;
+
   const handleNewChat = () => {
     if (messages.length > 0 && !confirm('Start a new chat? Current conversation will be cleared.')) {
       return;
@@ -927,12 +976,37 @@ export default function Home() {
                   Upload your course materials and ask questions. I&apos;ll help you understand
                   concepts, summarize readings, and prepare for discussions.
                 </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {suggestedQuestions.map((q, i) => (
+                {documents.length > 0 && (
+                  <div className="flex items-center justify-between mb-3 text-xs text-slate-500">
+                    <span>
+                      {suggestionsLoading
+                        ? 'Reading your documents for questions…'
+                        : suggestions.length > 0
+                          ? 'Suggested from your documents'
+                          : 'Example questions'}
+                    </span>
                     <button
-                      key={i}
-                      onClick={() => setInput(q)}
-                      className="p-3 text-left text-sm text-slate-600 bg-white border border-slate-200 rounded-lg hover:border-columbia-400 hover:bg-columbia-50 transition-colors"
+                      onClick={() => setSuggestionsRound((n) => n + 1)}
+                      disabled={suggestionsLoading}
+                      className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-slate-100 disabled:opacity-50 transition-colors"
+                      title="Suggest different questions"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${suggestionsLoading ? 'animate-spin' : ''}`} />
+                      New questions
+                    </button>
+                  </div>
+                )}
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-2 gap-3 transition-opacity ${
+                    suggestionsLoading ? 'opacity-50' : ''
+                  }`}
+                >
+                  {starterQuestions.map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => sendMessage(q)}
+                      disabled={isLoading || suggestionsLoading}
+                      className="p-3 text-left text-sm text-slate-600 bg-white border border-slate-200 rounded-lg hover:border-columbia-400 hover:bg-columbia-50 disabled:cursor-wait transition-colors"
                     >
                       {q}
                     </button>
